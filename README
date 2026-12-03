@@ -1,0 +1,20 @@
+# R scripts DNA barcoding analysis of cave-dwelling artrhopods from XPN
+
+## Description
+The repository includes R scriots witht he analyses conducted on DNA barcopding sequences generated form cave-dwelling invertebrates collected in caves of the XPN de la Diputació de Barcelona.
+
+## Contents
+- Data: datasets used in the study.
+- Scripts: R scripts for data analysis.
+- Results: outputs and figures.
+
+## Authors
+Miquel A Arnedo, Universitat de Barcelona
+
+## Citation
+"A multitaxon approach to investigate genetic diversity in cave invertebrates with contrasting levels of subterranean dependency" submitted to Subterranean Biology
+
+## Licence
+Peel free to reuse the code, and improve it!
+## Contact
+manredo@ub.edu
