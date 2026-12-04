@@ -1,0 +1,16 @@
+"F_G_sp","N_total","N_used","Parks","Populations","AMOVA_model","AMOVA_possible","Reason"
+"Ara_Ast_gra",8,7,1,2,"park_loc",TRUE,NA
+"Ara_Bel_xam",3,NA,2,2,NA,FALSE,"Fewer than 2 populations with minimum sample size"
+"Ara_Met_bou",37,37,3,10,"parks/park_loc",TRUE,NA
+"Ara_Met_mer",21,21,1,5,"park_loc",TRUE,NA
+"Ara_Pho_pha",24,24,3,7,"parks/park_loc",TRUE,NA
+"Cru_Ste_vir",5,NA,1,1,NA,FALSE,"Fewer than 2 populations with minimum sample size"
+"Ins_Dic_rel",5,NA,1,1,NA,FALSE,"Fewer than 2 populations with minimum sample size"
+"Ins_Dol_lin",14,14,2,4,"parks/park_loc",TRUE,NA
+"Ins_Het_atr",11,9,1,2,"park_loc",TRUE,NA
+"Ins_Lae_ter",14,13,1,4,"park_loc",TRUE,NA
+"Ins_Lim_nub",72,72,3,15,"parks/park_loc",TRUE,NA
+"Ins_Par_can",6,NA,1,2,NA,FALSE,"Fewer than 2 populations with minimum sample size"
+"Ins_Par_cru",8,8,1,2,"park_loc",TRUE,NA
+"Ins_Tro_fer",4,NA,2,4,NA,FALSE,"Fewer than 2 populations with minimum sample size"
+"Ins_Tro_san",21,20,1,4,"park_loc",TRUE,NA

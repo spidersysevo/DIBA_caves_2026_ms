@@ -1,0 +1,2869 @@
+---
+title: "Genetic analysis of cave-dwelling arhtropod species from Xarxa de Parcs Naturals"
+author: "Miquel Arnedo"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  pdf_document:
+    toc: true
+    latex_engine: xelatex
+  html_document:
+    toc: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE
+)
+
+library(Biostrings)
+library(ape)
+library(pegas)
+library(dplyr)
+library(purrr)
+library(tibble)
+library(haplotypes)
+library(kableExtra)
+library(ecodist)
+library(ggplot2)
+library(tidyr)
+```
+
+This document runs the complete analysis from sequence-quality filtering through
+diversity, population structure, custom TCS networks, and isolation by distance.
+All paths are relative to the R project directory.
+
+# Data
+
+```{r load-data}
+x_all <- readDNAStringSet("./data/DIBA_2022_2024_labels_san_3.fasta")
+
+# Previously identified highly divergent sequences (probable misidentifications).
+excluded_sequence_ids <- c(
+  "Ins_Het_atr_SLL_17_PK1549",
+  "Ins_Lae_ter_SLL_19_PK1468",
+  "Ara_Met_bou_MON_9_PK1873",
+  "Ins_Lae_ter_SLL_14_PK1596",
+  "Ins_Lae_ter_SLL_14_PK1597",
+  "Ins_Lae_ter_SLL_17_PK1620",
+  "Ara_Met_bou_MON_10_PK1771"
+)
+x_all <- x_all[!names(x_all) %in% excluded_sequence_ids]
+seq_names <- names(x_all)
+```
+
+```{r}
+# Parse sequence names into populations and species
+metadata_base <- data.frame(
+  sequence_id = seq_names,
+  family = sapply(strsplit(seq_names, "_"), `[`, 1),
+  genus = sapply(strsplit(seq_names, "_"), `[`, 2),
+  species = sapply(strsplit(seq_names, "_"), `[`, 3),
+  parks = sapply(strsplit(seq_names, "_"), `[`, 4),
+  population = sapply(strsplit(seq_names, "_"), `[`, 5),
+  individual  = sapply(strsplit(seq_names, "_"), `[`, 6)
+)
+# Add population–species combination
+metadata_base <- metadata_base %>%
+  dplyr::mutate(pop_species = paste(population, species, sep = "_"))
+
+# Add population–park combination
+metadata_base <- metadata_base %>%
+  dplyr::mutate(park_loc = paste(parks, population, sep = "_"))
+
+# Add species–genus-family combination
+metadata_base <- metadata_base %>%
+  dplyr::mutate(F_G_sp = paste(family, genus, species, sep = "_"))
+
+## ---- metadata-checks ---------------------------------------------------
+# Duplicated sequence IDs
+dup_ids <- metadata_base %>%
+  count(sequence_id) %>%
+  dplyr::filter(n > 1)
+
+dup_ids
+
+# Sample sizes by species
+species_sizes <- metadata_base %>%
+  count(F_G_sp, sort = TRUE)
+
+species_sizes
+```
+
+## Basic sequence diagnostics per sample
+This section computes two things for each sequence:
+effective_length: number of non-missing positions
+trailing_missing_prop: fraction of trailing missing positions at the 3' end
+
+```{r include=FALSE}
+## ---- sequence-diagnostics ----------------------------------------------
+trailing_missing_prop <- function(seq_char, missing = c("N", "n", "?", "-", ".")) {
+  x <- strsplit(seq_char, "")[[1]]
+  is_miss <- x %in% missing
+  
+  if (length(is_miss) == 0) return(NA_real_)
+  if (!any(is_miss)) return(0)
+  
+  rr <- rle(rev(is_miss))
+  trailing_n <- if (rr$values[1]) rr$lengths[1] else 0
+  
+  trailing_n / length(x)
+}
+
+effective_length <- function(seq_char, missing = c("N", "n", "?", "-", ".")) {
+  x <- strsplit(seq_char, "")[[1]]
+  sum(!(x %in% missing))
+}
+
+seq_vec <- as.character(x_all)
+
+seq_diag <- tibble(
+  sequence_id = names(x_all),
+  effective_length = vapply(seq_vec, effective_length, numeric(1)),
+  trailing_missing_prop = vapply(seq_vec, trailing_missing_prop, numeric(1))
+)
+
+seq_diag
+```
+
+### Join diagnostics back to metadata
+
+```{r, echo=TRUE, results='hide'}
+## ---- metadata-with-diagnostics -----------------------------------------
+metadata_base <- metadata_base %>%
+  left_join(seq_diag, by = "sequence_id")
+
+metadata_base
+```
+
+### Species-level preview of sequence quality
+This shows which species are likely to be penalized by a global threshold.
+
+```{r}
+## ---- species-preview ---------------------------------------------------
+species_preview <- metadata_base %>%
+  group_by(F_G_sp) %>%
+  dplyr::summarise(
+    N = n(),
+    min_eff_length = min(effective_length, na.rm = TRUE),
+    q1_eff_length = quantile(effective_length, probs = 0.25, na.rm = TRUE),
+    median_eff_length = median(effective_length, na.rm = TRUE),
+    max_eff_length = max(effective_length, na.rm = TRUE),
+    min_trailing_missing = min(trailing_missing_prop, na.rm = TRUE),
+    median_trailing_missing = median(trailing_missing_prop, na.rm = TRUE),
+    max_trailing_missing = max(trailing_missing_prop, na.rm = TRUE),
+    n_parks = n_distinct(parks),
+    n_populations = n_distinct(park_loc),
+    .groups = "drop"
+  ) %>%
+  dplyr::arrange(min_eff_length, desc(max_trailing_missing))
+
+species_preview
+```
+
+### Preview the old global filter
+This is only for comparison.
+Old rule:
+effective length >= 600
+trailing missing proportion <= 0.10
+
+```{r, echo=TRUE, results='hide'}
+## ---- old-global-filter-preview -----------------------------------------
+metadata_base <- metadata_base %>%
+  dplyr::mutate(
+    pass_old_filter = effective_length >= 600 &
+      trailing_missing_prop <= 0.10
+  )
+
+old_filter_preview <- metadata_base %>%
+  group_by(F_G_sp) %>%
+  dplyr::summarise(
+    N_total = n(),
+    N_pass = sum(pass_old_filter, na.rm = TRUE),
+    prop_pass = N_pass / N_total,
+    n_parks_pass = n_distinct(parks[pass_old_filter]),
+    n_populations_pass = n_distinct(park_loc[pass_old_filter]),
+    .groups = "drop"
+  ) %>%
+  dplyr::arrange(prop_pass, N_pass)
+
+old_filter_preview
+```
+
+### Identify species badly affected by the old filter
+These are usually the ones where a species-specific rule will help most.
+
+```{r}
+## ---- impacted-species --------------------------------------------------
+species_impacted <- old_filter_preview %>%
+  dplyr::filter(N_pass == 0 | prop_pass < 0.5)
+
+species_impacted
+```
+
+### Build the old global-filtered dataset for comparison
+This is not the final dataset. It is just useful as a benchmark.
+
+```{r, echo=TRUE, results='hide'}
+## ---- old-filtered-data -------------------------------------------------
+keep_old <- metadata_base$pass_old_filter
+
+x_oldfilter <- x_all[keep_old]
+metadata_oldfilter <- metadata_base[keep_old, , drop = FALSE]
+
+cat("Sequences retained under old global filter:", length(x_oldfilter), "\n")
+cat("Species retained under old global filter:",
+    n_distinct(metadata_oldfilter$F_G_sp), "\n")
+```
+
+### Optional checks by park and population
+These are useful to see whether filtering destroys the structure needed for AMOVA or PhiST.
+
+```{r, echo=TRUE, results='hide'}
+## ---- old-filter-structure-preview --------------------------------------
+structure_preview <- metadata_base %>%
+  group_by(F_G_sp) %>%
+  dplyr::summarise(
+    n_pop_total = n_distinct(park_loc),
+    n_pop_pass = n_distinct(park_loc[pass_old_filter]),
+    n_parks_total = n_distinct(parks),
+    n_parks_pass = n_distinct(parks[pass_old_filter]),
+    .groups = "drop"
+  ) %>%
+  dplyr::arrange(n_pop_pass, n_parks_pass)
+
+structure_preview
+```
+
+### Save preliminary outputs
+
+```{r}
+## ---- save-preliminary-results ------------------------------------------
+dir.create("results_preliminary", showWarnings = FALSE)
+
+write.csv(metadata_base,
+          "results_preliminary/metadata_base.csv",
+          row.names = FALSE)
+
+write.csv(species_sizes,
+          "results_preliminary/species_sizes.csv",
+          row.names = FALSE)
+
+write.csv(species_preview,
+          "results_preliminary/species_preview.csv",
+          row.names = FALSE)
+
+write.csv(old_filter_preview,
+          "results_preliminary/old_filter_preview.csv",
+          row.names = FALSE)
+
+write.csv(species_impacted,
+          "results_preliminary/species_impacted_by_old_filter.csv",
+          row.names = FALSE)
+
+write.csv(structure_preview,
+          "results_preliminary/structure_preview_old_filter.csv",
+          row.names = FALSE)
+```
+
+
+## Species-specific cutoff optimization
+
+### Simple species-specific overlap optimizer
+
+Function to choose the best overlap cutoff for one species
+Rule:
+“Which cutoff keeps the most sequences? If several keep the same number, choose the strictest among them.”
+test candidate cutoffs from high to low
+choose the highest cutoff that retains at least min_n sequences and min_pops populations
+if none satisfies the rule, choose the cutoff retaining the most sequences
+
+- maximize n_keep
+- require at least min_n = 2
+- require at least min_pops = 1
+- among ties, choose the highest min_overlap
+
+```{r, echo=TRUE, results='hide'}
+## ---- choose-overlap-one-species ----------------------------------------
+choose_species_cutoff <- function(meta_sp,
+                                  overlap_grid = seq(650, 350, by = -10),
+                                  min_n = 2,
+                                  min_pops = 1) {
+  
+  res <- lapply(overlap_grid, function(cutoff) {
+    keep <- meta_sp$effective_length >= cutoff
+    
+    tibble::tibble(
+      F_G_sp = unique(meta_sp$F_G_sp),
+      min_overlap = cutoff,
+      n_total = nrow(meta_sp),
+      n_keep = sum(keep, na.rm = TRUE),
+      prop_kept = sum(keep, na.rm = TRUE) / nrow(meta_sp),
+      n_pops_keep = dplyr::n_distinct(meta_sp$park_loc[keep]),
+      n_parks_keep = dplyr::n_distinct(meta_sp$parks[keep]),
+      feasible = sum(keep, na.rm = TRUE) >= min_n &&
+        dplyr::n_distinct(meta_sp$park_loc[keep]) >= min_pops
+    )
+  }) %>%
+    dplyr::bind_rows()
+  
+  best <- res %>%
+    dplyr::filter(feasible) %>%
+    dplyr::arrange(dplyr::desc(n_keep), dplyr::desc(min_overlap)) %>%
+    dplyr::slice(1)
+  
+  if (nrow(best) == 0) {
+    best <- res %>%
+      dplyr::arrange(dplyr::desc(n_keep), dplyr::desc(min_overlap)) %>%
+      dplyr::slice(1)
+  }
+  
+  list(
+    grid_results = res,
+    best = best
+  )
+}
+```
+
+
+### Run optimization for all species
+Choose settings.
+A good starting point is:
+min_n = 2
+min_pops = 1
+overlap_grid <- seq(650, 350, by = -10)
+
+Then run a second stricter version for structure analyses only:
+min_pops <- 2
+
+**That gives you two filtered datasets**:
+- one maximizing species retention for diversity
+- one ensuring enough population structure for ΦST / AMOVA
+
+```{r}
+## ---- simple-optimizer-settings -----------------------------------------
+species_names <- unique(metadata_base$F_G_sp)
+
+overlap_grid <- seq(650, 350, by = -10)
+min_n <- 2
+min_pops <- 1
+```
+
+```{r}
+## ---- run-simple-optimizer ----------------------------------------------
+simple_opt_results <- lapply(species_names, function(sp) {
+  meta_sp <- metadata_base %>%
+    dplyr::filter(F_G_sp == sp)
+  
+  choose_species_cutoff(
+    meta_sp = meta_sp,
+    overlap_grid = overlap_grid,
+    min_n = min_n,
+    min_pops = min_pops
+  )
+})
+
+names(simple_opt_results) <- species_names
+```
+
+### Extract best cutoff per species
+
+```{r, echo=TRUE, results='hide'}
+## ---- extract-simple-best-cutoffs ---------------------------------------
+best_cutoffs_simple <- bind_rows(lapply(simple_opt_results, `[[`, "best")) %>%
+  dplyr::arrange(F_G_sp)
+
+best_cutoffs_simple
+```
+
+### Save full grid results
+
+```{r, echo=TRUE, results='hide'}
+## ---- simple-grid-results ------------------------------------------------
+all_grid_results_simple <- bind_rows(lapply(simple_opt_results, `[[`, "grid_results"))
+
+all_grid_results_simple
+```
+
+### Build the optimized filtered dataset
+This applies the selected species-specific cutoffs and creates:
+- x_opt
+- metadata_opt
+
+```{r}
+## ---- apply-simple-cutoffs ----------------------------------------------
+apply_simple_cutoffs <- function(x_all, metadata_base, best_cutoffs_simple) {
+  
+  keep_ids <- character(0)
+  
+  for (i in seq_len(nrow(best_cutoffs_simple))) {
+    sp <- best_cutoffs_simple$F_G_sp[i]
+    cutoff_i <- best_cutoffs_simple$min_overlap[i]
+    
+    meta_sp <- metadata_base %>%
+      dplyr::filter(F_G_sp == sp)
+    
+    keep_sp <- meta_sp$effective_length >= cutoff_i
+    
+    keep_ids <- c(keep_ids, meta_sp$sequence_id[keep_sp])
+  }
+  
+  keep_ids <- unique(keep_ids)
+  
+  x_opt <- x_all[names(x_all) %in% keep_ids]
+  
+  metadata_opt <- metadata_base %>%
+    dplyr::filter(sequence_id %in% keep_ids) %>%
+    slice(match(names(x_opt), sequence_id))
+  
+  stopifnot(all(names(x_opt) == metadata_opt$sequence_id))
+  
+  list(
+    x_opt = x_opt,
+    metadata_opt = metadata_opt
+  )
+}
+```
+
+```{r}
+## ---- create-simple-optimized-dataset -----------------------------------
+opt_data_simple <- apply_simple_cutoffs(
+  x_all = x_all,
+  metadata_base = metadata_base,
+  best_cutoffs_simple = best_cutoffs_simple
+)
+
+x_opt <- opt_data_simple$x_opt
+metadata_opt <- opt_data_simple$metadata_opt
+
+cat("Sequences retained after simple optimization:", length(x_opt), "\n")
+cat("Species retained after simple optimization:",
+    dplyr::n_distinct(metadata_opt$F_G_sp), "\n")
+```
+
+### Compare old global filter vs optimized filter
+```{r}
+## ---- compare-old-vs-simple ---------------------------------------------
+compare_filters_simple <- bind_rows(
+  metadata_base %>%
+    dplyr::mutate(dataset = "old_global", keep = pass_old_filter) %>%
+    group_by(dataset, F_G_sp) %>%
+    dplyr::summarise(
+      N_kept = sum(keep, na.rm = TRUE),
+      n_pops_kept = n_distinct(park_loc[keep]),
+      .groups = "drop"
+    ),
+  
+  metadata_opt %>%
+    dplyr::mutate(dataset = "simple_opt", keep = TRUE) %>%
+    group_by(dataset, F_G_sp) %>%
+    dplyr::summarise(
+      N_kept = sum(keep, na.rm = TRUE),
+      n_pops_kept = n_distinct(park_loc[keep]),
+      .groups = "drop"
+    )
+) %>%
+  tidyr::pivot_wider(
+    names_from = dataset,
+    values_from = c(N_kept, n_pops_kept),
+    values_fill = 0
+  ) %>%
+  dplyr::mutate(
+    delta_N = N_kept_simple_opt - N_kept_old_global,
+    delta_pops = n_pops_kept_simple_opt - n_pops_kept_old_global
+  ) %>%
+  dplyr::arrange(desc(delta_N), desc(delta_pops))
+
+compare_filters_simple
+```
+
+### Save outputs
+
+```{r}
+## ---- save-simple-optimizer-results -------------------------------------
+dir.create("results_simple_optimization", showWarnings = FALSE)
+
+write.csv(
+  best_cutoffs_simple,
+  "results_simple_optimization/best_cutoffs_simple.csv",
+  row.names = FALSE
+)
+
+write.csv(
+  all_grid_results_simple,
+  "results_simple_optimization/all_grid_results_simple.csv",
+  row.names = FALSE
+)
+
+write.csv(
+  metadata_opt,
+  "results_simple_optimization/metadata_optimized_simple.csv",
+  row.names = FALSE
+)
+
+write.csv(
+  compare_filters_simple,
+  "results_simple_optimization/compare_old_vs_simple.csv",
+  row.names = FALSE
+)
+```
+
+# Analyses
+
+## Haplotype assignment on the optimized dataset
+
+The next step is to assign haplotypes from scratch on x_opt + metadata_opt, using a rule close to the one you described originally:
+sequences belong to the same haplotype when they have no conflicts at positions where both have unambiguous nucleotides
+the representative is the most resolved sequence in the group
+That is better for your case than pegas::haplotype().
+This section uses:
+- x_opt
+- metadata_opt
+and creates:
+- metadata_haps
+- hap_summary
+- x_haprep = representative sequences only
+
+```{r}
+## ---- haplotype-functions, message=FALSE, warning=FALSE -----------------
+# Missing / ambiguous symbols treated as unresolved
+missing_symbols <- c("N", "n", "?", "-", ".")
+
+seq_to_vec <- function(seq_char) {
+  strsplit(toupper(seq_char), "")[[1]]
+}
+
+# Number of resolved (non-missing) positions
+n_resolved_sites <- function(seq_char, missing = missing_symbols) {
+  x <- seq_to_vec(seq_char)
+  sum(!(x %in% missing))
+}
+
+# Compatibility rule:
+# two sequences are compatible if they do not conflict at positions
+# where both have unambiguous nucleotides
+compatible_no_conflict <- function(seq1, seq2, missing = missing_symbols) {
+  x1 <- seq_to_vec(seq1)
+  x2 <- seq_to_vec(seq2)
+  
+  both_resolved <- !(x1 %in% missing) & !(x2 %in% missing)
+  
+  # If no jointly resolved sites, treat as not compatible
+  # to avoid collapsing sequences with no real overlap
+  if (!any(both_resolved)) return(FALSE)
+  
+  all(x1[both_resolved] == x2[both_resolved])
+}
+```
+
+### Assign haplotypes within one species
+This follows a representative-based procedure:
+sort sequences by number of resolved sites
+take the most resolved unassigned sequence as representative of a new haplotype
+assign all remaining unassigned sequences compatible with that representative
+repeat until all sequences are assigned
+
+```{r}
+## ---- assign-haplotypes-one-species -------------------------------------
+assign_species_haplotypes <- function(x_sp, meta_sp, prefix = "H") {
+  
+  seq_df <- tibble(
+    sequence_id = names(x_sp),
+    sequence = as.character(x_sp)
+  ) %>%
+    dplyr::mutate(
+      resolved_sites = vapply(sequence, n_resolved_sites, numeric(1))
+    ) %>%
+    left_join(meta_sp, by = "sequence_id") %>%
+    dplyr::arrange(desc(resolved_sites), sequence_id)
+  
+  n_seq <- nrow(seq_df)
+  assigned <- rep(FALSE, n_seq)
+  hap_labels <- rep(NA_character_, n_seq)
+  rep_flags <- rep(FALSE, n_seq)
+  rep_ids <- rep(NA_character_, n_seq)
+  
+  hap_counter <- 0L
+  
+  while (any(!assigned)) {
+    i <- which(!assigned)[1]   # most resolved unassigned sequence
+    hap_counter <- hap_counter + 1L
+    hap_name <- sprintf("%s%03d", prefix, hap_counter)
+    
+    rep_seq <- seq_df$sequence[i]
+    rep_id  <- seq_df$sequence_id[i]
+    
+    compatible_idx <- which(!assigned & vapply(seq_df$sequence, function(s) {
+      compatible_no_conflict(rep_seq, s)
+    }, logical(1)))
+    
+    assigned[compatible_idx] <- TRUE
+    hap_labels[compatible_idx] <- hap_name
+    rep_ids[compatible_idx] <- rep_id
+    
+    rep_flags[i] <- TRUE
+  }
+  
+dplyr::select(seq_df, -sequence) %>%
+  dplyr::mutate(
+    haplotype_new = hap_labels,
+    haplotype_rep = rep_flags,
+    haplotype_rep_id = rep_ids
+  )
+}
+```
+
+### Run haplotype assignment for all species
+
+```{r, echo=TRUE, results='hide'}
+## ---- assign-haplotypes-all-species -------------------------------------
+species_names_opt <- unique(metadata_opt$F_G_sp)
+
+hap_assignments <- lapply(species_names_opt, function(sp) {
+  idx <- metadata_opt$F_G_sp == sp
+  
+  x_sp <- x_opt[idx]
+  meta_sp <- metadata_opt[idx, , drop = FALSE]
+  
+  assign_species_haplotypes(
+    x_sp = x_sp,
+    meta_sp = meta_sp,
+    prefix = "H"
+  ) %>%
+    dplyr::mutate(F_G_sp = sp, .before = 1)
+})
+
+metadata_haps <- bind_rows(hap_assignments)
+metadata_haps
+```
+
+### Re-number haplotypes globally if desired
+The previous step labels haplotypes within each species starting from H001.
+That is often fine, but if you want unique labels across the whole dataset, use this.
+
+```{r, echo=TRUE, results='hide'}
+## ---- optional-global-haplotype-names -----------------------------------
+hap_key <- metadata_haps %>%
+  distinct(F_G_sp, haplotype_new) %>%
+  dplyr::arrange(F_G_sp, haplotype_new) %>%
+  dplyr::mutate(haplotype_global = sprintf("H%03d", row_number()))
+
+metadata_haps <- metadata_haps %>%
+  left_join(hap_key, by = c("F_G_sp", "haplotype_new"))
+
+metadata_haps
+```
+
+### Build haplotype summary tables
+Species-level haplotype summary
+
+```{r}
+## ---- hap-summary-species -----------------------------------------------
+hap_summary_species <- metadata_haps %>%
+  group_by(F_G_sp) %>%
+  dplyr::summarise(
+    N_sequences = n(),
+    N_haplotypes = n_distinct(haplotype_global),
+    N_representatives = sum(haplotype_rep, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  dplyr::arrange(F_G_sp)
+
+hap_summary_species
+```
+
+### Haplotype counts within species
+
+```{r, echo=TRUE, results='hide'}
+## ---- hap-summary-counts ------------------------------------------------
+hap_summary_counts <- metadata_haps %>%
+  group_by(F_G_sp, haplotype_global, haplotype_rep_id) %>%
+  dplyr::summarise(
+    N = n(),
+    n_parks = n_distinct(parks),
+    n_populations = n_distinct(park_loc),
+    .groups = "drop"
+  ) %>%
+  dplyr::arrange(F_G_sp, haplotype_global)
+
+hap_summary_counts
+```
+
+Haplotype by populations table
+
+```{r include=FALSE}
+## ---- hap-summary-population --------------------------------------------
+hap_by_population <- metadata_haps %>%
+  count(F_G_sp, park_loc, haplotype_global, name = "N") %>%
+  dplyr::arrange(F_G_sp, park_loc, haplotype_global)
+
+hap_by_population
+```
+
+### Create representative-sequence dataset
+This is useful for supplementary tables and networks.
+
+```{r}
+## ---- representative-sequences ------------------------------------------
+rep_ids <- metadata_haps %>%
+  dplyr::filter(haplotype_rep) %>%
+  pull(sequence_id)
+
+x_haprep <- x_opt[names(x_opt) %in% rep_ids]
+
+metadata_haprep <- metadata_haps %>%
+  dplyr::filter(haplotype_rep) %>%
+  slice(match(names(x_haprep), sequence_id))
+
+stopifnot(all(names(x_haprep) == metadata_haprep$sequence_id))
+
+cat("Representative sequences:", length(x_haprep), "\n")
+```
+
+### Merge haplotypes back into the optimized metadata
+
+```{r, echo=TRUE, results='hide'}
+## ---- final-haplotype-metadata ------------------------------------------
+metadata_opt <- metadata_opt %>%
+  left_join(
+    metadata_haps %>%
+      dplyr::select(sequence_id, haplotype_new, haplotype_global, haplotype_rep, haplotype_rep_id),
+    by = "sequence_id"
+  )
+
+metadata_opt
+```
+
+### Save haplotype outputs
+
+```{r}
+## ---- save-haplotype-results --------------------------------------------
+dir.create("results_haplotypes", showWarnings = FALSE)
+
+write.csv(
+  metadata_haps,
+  "results_haplotypes/metadata_with_new_haplotypes.csv",
+  row.names = FALSE
+)
+
+write.csv(
+  hap_summary_species,
+  "results_haplotypes/haplotype_summary_by_species.csv",
+  row.names = FALSE
+)
+
+write.csv(
+  hap_summary_counts,
+  "results_haplotypes/haplotype_counts_by_species.csv",
+  row.names = FALSE
+)
+
+write.csv(
+  hap_by_population,
+  "results_haplotypes/haplotype_by_population.csv",
+  row.names = FALSE
+)
+
+write.csv(
+  metadata_haprep,
+  "results_haplotypes/haplotype_representatives_metadata.csv",
+  row.names = FALSE
+)
+
+```
+
+## Genetic diversity
+
+Once you confirm the haplotype counts look sensible, the next section should compute:
+- number of haplotypes from metadata_opt$haplotype_global
+- haplotype diversity from haplotype frequencies
+- segregating sites from x_opt
+- nucleotide diversity from x_opt
+- species by species and population by population, using the newly assigned haplotypes.
+
+### Diversity functions using the new haplotypes
+
+```{r}
+## ---- diversity-functions, message=FALSE, warning=FALSE -----------------
+calc_hd_from_haps <- function(hap_vec) {
+  hap_vec <- hap_vec[!is.na(hap_vec)]
+  n <- length(hap_vec)
+  
+  if (n <= 1) return(0)
+  
+  freqs <- table(hap_vec) / n
+  (n / (n - 1)) * (1 - sum(freqs^2))
+}
+
+calc_diversity_with_haps <- function(dna, meta, group_vars) {
+  
+  # Ensure DNAbin object is in a stable matrix-like form
+  if (!inherits(dna, "DNAbin")) {
+    stop("dna must be a DNAbin object")
+  }
+  
+  meta2 <- meta %>%
+    dplyr::mutate(.row_id = dplyr::row_number())
+  
+  groups <- meta2 %>%
+    dplyr::group_by(dplyr::across(dplyr::all_of(group_vars))) %>%
+    dplyr::group_split()
+  
+  res <- purrr::map_dfr(groups, function(df_g) {
+    idx <- df_g$.row_id
+    dna_g <- dna[idx, , drop = FALSE]
+    
+    n_seq <- nrow(df_g)
+    n_hap <- dplyr::n_distinct(df_g$haplotype_global[!is.na(df_g$haplotype_global)])
+    hd <- calc_hd_from_haps(df_g$haplotype_global)
+    
+    S <- if (n_seq < 2) {
+      0L
+    } else {
+      tryCatch(
+        length(ape::seg.sites(dna_g)),
+        error = function(e) NA_integer_
+      )
+    }
+    
+    Pi <- if (n_seq < 2) {
+      0
+    } else {
+      tryCatch(
+        pegas::nuc.div(dna_g, pairwise.deletion = TRUE),
+        error = function(e) NA_real_
+      )
+    }
+    
+    dplyr::bind_cols(
+      df_g[1, group_vars, drop = FALSE],
+      tibble::tibble(
+        N = n_seq,
+        Haplotypes = n_hap,
+        Segregating_sites = S,
+        Haplotype_diversity = hd,
+        Nucleotide_diversity = Pi
+      )
+    )
+  })
+  
+  res
+}
+```
+
+### Convert optimized sequences to DNAbin
+
+```{r}
+## ---- convert-optimized-dna ---------------------------------------------
+dna_opt <- ape::as.DNAbin(as.matrix(x_opt))
+```
+
+### Diversity by species
+
+```{r}
+## ---- diversity-by-species ----------------------------------------------
+div_species <- calc_diversity_with_haps(
+  dna = dna_opt,
+  meta = metadata_opt,
+  group_vars = c("family", "genus", "species", "F_G_sp")
+)
+
+div_species
+```
+
+### Diversity by population within species
+
+Here the population unit is park_loc.
+
+```{r, echo=TRUE, results='hide'}
+## ---- diversity-by-population -------------------------------------------
+div_population <- calc_diversity_with_haps(
+  dna = dna_opt,
+  meta = metadata_opt,
+  group_vars = c("family", "genus", "species", "F_G_sp", "parks", "population", "park_loc")
+)
+
+div_population
+```
+
+
+### Save diversity outputs
+
+```{r}
+## ---- save-diversity-results --------------------------------------------
+dir.create("results_diversity", showWarnings = FALSE)
+
+write.csv(
+  div_species,
+  "results_diversity/diversity_by_species.csv",
+  row.names = FALSE
+)
+
+write.csv(
+  div_population,
+  "results_diversity/diversity_by_population.csv",
+  row.names = FALSE
+)
+```
+
+
+## Structure analyses: pairwise ΦST
+
+After this, the next logical section is structure analyses on the optimized dataset:
+- pairwise PhiST among populations
+- AMOVA
+  - parks / park_loc when species occur in multiple parks
+  - park_loc when species occur in one park only
+
+That should use:
+- dna_opt
+- metadata_opt
+
+### Check required objects
+
+```{r}
+## ---- structure-checks --------------------------------------------------
+stopifnot(inherits(dna_opt, "DNAbin"))
+stopifnot(is.data.frame(metadata_opt))
+
+required_cols_structure <- c("sequence_id", "F_G_sp", "parks", "park_loc")
+missing_cols_structure <- setdiff(required_cols_structure, names(metadata_opt))
+
+if (length(missing_cols_structure) > 0) {
+  stop("metadata_opt is missing columns: ",
+       paste(missing_cols_structure, collapse = ", "))
+}
+
+stopifnot(nrow(metadata_opt) == nrow(dna_opt))
+```
+
+### Pairwise ΦST function
+This function runs pairwise ΦST within each species using park_loc as the population unit.
+A few notes on settings:
+min_n_per_pop = 3, but *2* is likely more realistic for your filtered cave dataset.
+nperm = 999 is a good compromise for testing; switch to *9999* later if runtime is acceptable.
+negatives = FALSE follows the package default, meaning negative ΦST values are not retained unless you explicitly allow them.
+
+```{r}
+## ---- pairphist-haplotypes-function -------------------------------------
+calc_pairwise_phist_haplotypes <- function(dna, meta, min_n_per_pop = 2,
+                                           nperm = 9999, negatives = FALSE,
+                                           showprogbar = FALSE) {
+  
+  stopifnot(inherits(dna, "DNAbin"))
+  stopifnot(is.data.frame(meta))
+  
+  species_names <- unique(meta$F_G_sp)
+  
+  out <- purrr::map(species_names, function(sp) {
+    idx_sp <- which(meta$F_G_sp == sp)
+    
+    meta_sp <- meta[idx_sp, , drop = FALSE]
+    dna_sp  <- dna[idx_sp, , drop = FALSE]
+    
+    pop_tab <- table(meta_sp$park_loc)
+    keep_pops <- names(pop_tab)[pop_tab >= min_n_per_pop]
+    
+    message(
+      sp, ": total pops=", length(pop_tab),
+      ", eligible pops=", length(keep_pops)
+    )
+    
+    if (length(keep_pops) < 2) {
+      return(NULL)
+    }
+    
+    keep <- meta_sp$park_loc %in% keep_pops
+    
+    meta_f <- meta_sp[keep, , drop = FALSE]
+    dna_f  <- dna_sp[keep, , drop = FALSE]
+    
+    dna_h <- tryCatch(
+      haplotypes::as.dna(dna_f),
+      error = function(e) {
+        message(sp, ": as.dna failed -> ", e$message)
+        NULL
+      }
+    )
+    
+    if (is.null(dna_h)) {
+      return(NULL)
+    }
+    
+    pst <- tryCatch(
+      haplotypes::pairPhiST(
+        dna_h,
+        populations = meta_f$park_loc,
+        nperm = nperm,
+        negatives = negatives,
+        showprogbar = showprogbar
+      ),
+      error = function(e) {
+        message(sp, ": pairPhiST failed -> ", e$message)
+        NULL
+      }
+    )
+    
+    if (is.null(pst)) {
+      return(NULL)
+    }
+    
+    phi_mat <- as.matrix(pst$PhiST)
+    
+    phi_df <- as.data.frame(as.table(phi_mat), stringsAsFactors = FALSE)
+    colnames(phi_df) <- c("Pop1", "Pop2", "PhiST")
+    
+    phi_df <- phi_df %>%
+      dplyr::filter(Pop1 != Pop2)
+    
+    if (!is.null(pst$p)) {
+      p_mat <- as.matrix(pst$p)
+      p_df <- as.data.frame(as.table(p_mat), stringsAsFactors = FALSE)
+      colnames(p_df) <- c("Pop1", "Pop2", "P_value")
+      
+      phi_df <- phi_df %>%
+        dplyr::left_join(p_df, by = c("Pop1", "Pop2"))
+    } else {
+      phi_df <- phi_df %>%
+        dplyr::mutate(P_value = NA_real_)
+    }
+    
+    phi_df %>%
+      dplyr::mutate(
+        F_G_sp = sp,
+        .before = 1
+      ) %>%
+      dplyr::mutate(
+        N1 = as.integer(pop_tab[match(Pop1, names(pop_tab))]),
+        N2 = as.integer(pop_tab[match(Pop2, names(pop_tab))])
+      ) %>%
+      dplyr::select(F_G_sp, Pop1, Pop2, N1, N2, PhiST, P_value)
+  })
+  
+  dplyr::bind_rows(out)
+}
+```
+
+### Run pairwise ΦST
+
+```{r, echo=TRUE, results='hide'}
+## ---- run-pairphist-haplotypes ------------------------------------------
+pairwise_phist <- calc_pairwise_phist_haplotypes(
+  dna = dna_opt,
+  meta = metadata_opt,
+  min_n_per_pop = 2,
+  nperm = 9999,
+  negatives = FALSE,
+  showprogbar = FALSE
+)
+
+pairwise_phist
+
+# to keep only unique comparisons
+pairwise_phist_unique <- pairwise_phist %>%
+  dplyr::rowwise() %>%
+  dplyr::mutate(
+    PopA = min(Pop1, Pop2),
+    PopB = max(Pop1, Pop2)
+  ) %>%
+  dplyr::ungroup() %>%
+  dplyr::distinct(F_G_sp, PopA, PopB, .keep_all = TRUE) %>%
+  dplyr::select(-PopA, -PopB)
+
+pairwise_phist_unique
+
+dir.create("results_structure", showWarnings = FALSE)
+
+write.csv(
+  pairwise_phist,
+  "results_structure/pairwise_phist_haplotypes.csv",
+  row.names = FALSE
+)
+```
+
+### Clean the pairwise ΦST results
+
+```{r, echo=TRUE, results='hide'}
+## ---- pairphist-clean-table, message=FALSE, warning=FALSE ---------------
+pairwise_phist_table <- pairwise_phist %>%
+  dplyr::rowwise() %>%
+  dplyr::mutate(
+    PopA = min(Pop1, Pop2),
+    PopB = max(Pop1, Pop2),
+    NA_ = min(N1, N2),
+    NB_ = max(N1, N2)
+  ) %>%
+  dplyr::ungroup() %>%
+  dplyr::distinct(F_G_sp, PopA, PopB, .keep_all = TRUE) %>%
+  dplyr::transmute(
+    Species = F_G_sp,
+    Population_1 = PopA,
+    Population_2 = PopB,
+    N1 = NA_,
+    N2 = NB_,
+    PhiST = round(PhiST, 4),
+    P_value = dplyr::if_else(is.na(P_value), NA_real_, round(P_value, 4))
+  ) %>%
+  dplyr::arrange(Species, Population_1, Population_2)
+
+pairwise_phist_table
+
+## ---- pairphist-significance --------------------------------------------
+pairwise_phist_table_sig <- pairwise_phist_table %>%
+  dplyr::mutate(
+    Significance = dplyr::case_when(
+      is.na(P_value) ~ "",
+      P_value < 0.001 ~ "***",
+      P_value < 0.01  ~ "**",
+      P_value < 0.05  ~ "*",
+      TRUE ~ "ns"
+    )
+  )
+
+pairwise_phist_table_sig
+```
+
+
+### Grouped table by species
+
+```{r, echo=TRUE, results='hide'}
+## ---- pairphist-kableextra ----------------------------------------------
+pairwise_phist_grouped <- pairwise_phist_table %>%
+  dplyr::group_by(Species) %>%
+  dplyr::mutate(.rows_in_species = dplyr::n()) %>%
+  dplyr::ungroup()
+
+kbl_phist <- knitr::kable(
+  pairwise_phist_grouped %>%
+    dplyr::select(-.rows_in_species),
+  align = c("l", "l", "l", "r", "r", "r", "r"),
+  caption = "Pairwise ΦST among populations within species.",
+  booktabs = TRUE
+) %>%
+  kableExtra::kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "hover", "condensed")
+  )
+
+species_counts_phist <- pairwise_phist_grouped %>%
+  dplyr::count(Species, name = "n_rows")
+
+row_start <- 1
+for (i in seq_len(nrow(species_counts_phist))) {
+  row_end <- row_start + species_counts_phist$n_rows[i] - 1
+  kbl_phist <- kbl_phist %>%
+    kableExtra::group_rows(
+      species_counts_phist$Species[i],
+      row_start,
+      row_end
+    )
+  row_start <- row_end + 1
+}
+
+kbl_phist
+
+```
+
+
+## Structure analyses: AMOVA
+
+### AMOVA function by species
+
+This function chooses the AMOVA design automatically:
+- parks / park_loc if at least 2 parks are represented
+- park_loc if only 1 park is represented
+- skip if fewer than 2 populations meet min_n_per_pop
+
+```{r}
+## ---- amova-function ----------------------------------------------------
+run_species_amova <- function(dna, meta, min_n_per_pop = 2,
+                              nperm = 9999, dist_model = "raw") {
+  
+  species_names <- unique(meta$F_G_sp)
+  
+  amova_results <- purrr::map(species_names, function(sp) {
+    idx_sp <- which(meta$F_G_sp == sp)
+    
+    meta_sp <- meta[idx_sp, , drop = FALSE]
+    dna_sp  <- dna[idx_sp, , drop = FALSE]
+    
+    pop_tab <- table(meta_sp$park_loc)
+keep_pops <- names(pop_tab)[pop_tab >= min_n_per_pop]
+
+if (length(keep_pops) < 2) {
+  return(list(
+    summary = tibble::tibble(
+      F_G_sp = sp,
+      N_total = nrow(meta_sp),
+      N_used = NA_integer_,
+      Parks = dplyr::n_distinct(meta_sp$parks),
+      Populations = dplyr::n_distinct(meta_sp$park_loc),
+      AMOVA_model = NA_character_,
+      AMOVA_possible = FALSE,
+      Reason = "Fewer than 2 populations with minimum sample size"
+    ),
+    amova = NULL
+  ))
+}
+    
+    keep <- meta_sp$park_loc %in% keep_pops
+    
+    meta_f <- meta_sp[keep, , drop = FALSE]
+    dna_f  <- dna_sp[keep, , drop = FALSE]
+    
+    n_parks <- dplyr::n_distinct(meta_f$parks)
+    n_pops  <- dplyr::n_distinct(meta_f$park_loc)
+    
+    D <- tryCatch(
+      ape::dist.dna(dna_f, model = dist_model, pairwise.deletion = TRUE),
+      error = function(e) NULL
+    )
+    
+    if (is.null(D)) {
+      return(list(
+        summary = tibble::tibble(
+          F_G_sp = sp,
+          N_total = nrow(meta_sp),
+          N_used = nrow(meta_f),
+          Parks = n_parks,
+          Populations = n_pops,
+          AMOVA_model = NA_character_,
+          AMOVA_possible = FALSE,
+          Reason = "Distance matrix could not be calculated"
+        ),
+        amova = NULL
+      ))
+    }
+    
+    if (n_parks >= 2) {
+      model_used <- "parks/park_loc"
+      am <- tryCatch(
+        pegas::amova(D ~ parks/park_loc, data = meta_f, nperm = nperm),
+        error = function(e) e
+      )
+    } else {
+      model_used <- "park_loc"
+      am <- tryCatch(
+        pegas::amova(D ~ park_loc, data = meta_f, nperm = nperm),
+        error = function(e) e
+      )
+    }
+    
+    if (inherits(am, "error")) {
+      return(list(
+        summary = tibble::tibble(
+          F_G_sp = sp,
+          N_total = nrow(meta_sp),
+          N_used = nrow(meta_f),
+          Parks = n_parks,
+          Populations = n_pops,
+          AMOVA_model = model_used,
+          AMOVA_possible = FALSE,
+          Reason = am$message
+        ),
+        amova = NULL
+      ))
+    }
+    
+    list(
+      summary = tibble::tibble(
+        F_G_sp = sp,
+        N_total = nrow(meta_sp),
+        N_used = nrow(meta_f),
+        Parks = n_parks,
+        Populations = n_pops,
+        AMOVA_model = model_used,
+        AMOVA_possible = TRUE,
+        Reason = NA_character_
+      ),
+      amova = am
+    )
+  })
+  
+  amova_summary <- dplyr::bind_rows(purrr::map(amova_results, "summary"))
+  amova_objects <- purrr::map(amova_results, "amova")
+  names(amova_objects) <- species_names
+  
+  list(
+    summary = amova_summary,
+    amova_objects = amova_objects
+  )
+}
+```
+
+### Run AMOVA
+
+```{r, echo=TRUE, results='hide'}
+## ---- run-amova ---------------------------------------------------------
+amova_res <- run_species_amova(
+  dna = dna_opt,
+  meta = metadata_opt,
+  min_n_per_pop = 2,
+  nperm = 9999,
+  dist_model = "raw"
+)
+
+amova_summary <- amova_res$summary
+amova_summary
+```
+
+### Publication-quality AMOVA table
+
+```{r}
+## ---- amova-publication-table, message=FALSE, warning=FALSE -------------
+extract_amova_table <- function(amova_objects, amova_summary) {
+  
+  res <- lapply(names(amova_objects), function(sp) {
+    
+    am <- amova_objects[[sp]]
+    if (is.null(am)) return(NULL)
+    
+    vc <- am$varcomp
+    tb <- am$tab
+    
+    model_used <- amova_summary %>%
+      dplyr::filter(F_G_sp == sp) %>%
+      dplyr::pull(AMOVA_model)
+    
+    model_used <- if (length(model_used) == 0) NA_character_ else model_used[1]
+    
+    if (model_used == "parks/park_loc") {
+      source <- c(
+        "Among parks",
+        "Among populations within parks",
+        "Within populations"
+      )
+    } else if (model_used == "park_loc") {
+      source <- c(
+        "Among populations",
+        "Within populations"
+      )
+    } else {
+      source <- paste("Component", seq_len(nrow(vc)))
+    }
+    
+    source <- source[seq_len(nrow(vc))]
+    
+    total_var <- sum(vc$sigma2, na.rm = TRUE)
+    
+    tibble::tibble(
+      Species = sp,
+      Model = model_used,
+      Source = source,
+      df = tb$df[seq_len(nrow(vc))],
+      Variance_component = vc$sigma2,
+      Percent_variation = 100 * vc$sigma2 / total_var,
+      P_value = vc$P.value
+    )
+  })
+  
+  dplyr::bind_rows(res)
+}
+
+amova_publication_table <- extract_amova_table(
+  amova_objects = amova_res$amova_objects,
+  amova_summary = amova_summary
+) %>%
+  dplyr::mutate(
+    Variance_component = round(Variance_component, 6),
+    Percent_variation = round(Percent_variation, 2),
+    P_value = dplyr::if_else(is.na(P_value), NA_real_, round(P_value, 4))
+  ) %>%
+  dplyr::arrange(Species)
+
+amova_publication_table
+```
+
+### Save structure outputs
+
+```{r}
+## ---- save-structure-results --------------------------------------------
+dir.create("results_structure", showWarnings = FALSE)
+
+write.csv(
+  pairwise_phist_table_sig,
+  "results_structure/pairwise_phist_table_sig.csv",
+  row.names = FALSE
+)
+
+write.csv(
+  amova_summary,
+  "results_structure/amova_summary.csv",
+  row.names = FALSE
+)
+
+## ---- save-amova-publication-table --------------------------------------
+write.csv(
+  amova_publication_table,
+  "results_structure/amova_publication_table.csv",
+  row.names = FALSE
+)
+
+```
+
+### Combined table of structure indices
+
+```{r}
+# ------------------------------
+# 1. Cave -> park lookup
+# ------------------------------
+park_lookup <- metadata_opt %>%
+  dplyr::distinct(park_loc, parks)
+
+# ------------------------------
+# 2. Add park identity to each pairwise PhiST comparison
+# ------------------------------
+phist_joined <- pairwise_phist_table_sig %>%
+  dplyr::left_join(park_lookup, by = c("Population_1" = "park_loc")) %>%
+  dplyr::rename(Park1 = parks) %>%
+  dplyr::left_join(park_lookup, by = c("Population_2" = "park_loc")) %>%
+  dplyr::rename(Park2 = parks) %>%
+  dplyr::mutate(
+    Comparison_type = dplyr::if_else(Park1 == Park2, "Within_park", "Between_parks"),
+    PhiST = dplyr::if_else(PhiST < 0, 0, PhiST),
+    Significant = dplyr::if_else(!is.na(P_value) & P_value < 0.05, 1L, 0L)
+  )
+
+# ------------------------------
+# 3. Summarize PhiST by species and comparison type
+# ------------------------------
+phist_summary <- phist_joined %>%
+  dplyr::group_by(Species, Comparison_type) %>%
+  dplyr::summarise(
+    N_comparisons = dplyr::n(),
+    Mean_PhiST = mean(PhiST, na.rm = TRUE),
+    Min_PhiST = min(PhiST, na.rm = TRUE),
+    Max_PhiST = max(PhiST, na.rm = TRUE),
+    N_significant = sum(Significant, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  dplyr::mutate(
+    Mean_PhiST = round(Mean_PhiST, 3),
+    PhiST_range = paste0(round(Min_PhiST, 3), "–", round(Max_PhiST, 3)),
+    Sig_comp = paste0(N_significant, "/", N_comparisons)
+  ) %>%
+  dplyr::select(Species, Comparison_type, Mean_PhiST, PhiST_range, Sig_comp) %>%
+  tidyr::pivot_wider(
+    names_from = Comparison_type,
+    values_from = c(Mean_PhiST, PhiST_range, Sig_comp)
+  )
+
+# ------------------------------
+# 4. Calculate N_used for PhiST
+# ------------------------------
+phist_caves_used <- pairwise_phist_table_sig %>%
+  dplyr::select(Species, Population_1, Population_2) %>%
+  tidyr::pivot_longer(
+    cols = c(Population_1, Population_2),
+    names_to = "Population_role",
+    values_to = "park_loc"
+  ) %>%
+  dplyr::distinct(Species, park_loc)
+
+phist_n_used <- phist_caves_used %>%
+  dplyr::left_join(
+    metadata_opt %>%
+      dplyr::count(F_G_sp, park_loc, name = "n_seq"),
+    by = c("Species" = "F_G_sp", "park_loc" = "park_loc")
+  ) %>%
+  dplyr::group_by(Species) %>%
+  dplyr::summarise(
+    N_used_PhiST = sum(n_seq, na.rm = TRUE),
+    Caves_PhiST = dplyr::n_distinct(park_loc),
+    .groups = "drop"
+  )
+
+# ------------------------------
+# 5. Prepare AMOVA summary with explicit names
+# ------------------------------
+amova_compact <- amova_summary %>%
+  dplyr::transmute(
+    Species = F_G_sp,
+    N_used_AMOVA = N_used,
+    Parks_AMOVA = Parks,
+    Caves_AMOVA = Populations,
+    AMOVA_model,
+    AMOVA_possible
+  )
+
+# ------------------------------
+# 6. Combine everything
+# ------------------------------
+genetic_structure_summary <- phist_n_used %>%
+  dplyr::left_join(phist_summary, by = "Species") %>%
+  dplyr::left_join(amova_compact, by = "Species") %>%
+  dplyr::select(
+    Species,
+    N_used_PhiST,
+    Caves_PhiST,
+    N_used_AMOVA,
+    Parks_AMOVA,
+    Caves_AMOVA,
+    Mean_PhiST_Within_park,
+    PhiST_range_Within_park,
+    Sig_comp_Within_park,
+    Mean_PhiST_Between_parks,
+    PhiST_range_Between_parks,
+    Sig_comp_Between_parks,
+    AMOVA_model,
+    AMOVA_possible
+  ) %>%
+  dplyr::arrange(Species)
+
+# ------------------------------
+# 7. Export
+# ------------------------------
+write.csv(
+  genetic_structure_summary,
+  "results_structure/genetic_structure_summary_compact.csv",
+  row.names = FALSE
+)
+
+genetic_structure_summary
+```
+
+
+
+## TCS haplotype networks
+
+The following section builds and plots the haplotype networks directly in R.
+
+```{r}
+## ---- custom-tcs-setup, message=FALSE, warning=FALSE --------------------
+if (!requireNamespace("plotrix", quietly = TRUE)) {
+  stop("Package 'plotrix' is required for the custom TCS network plots.")
+}
+```
+
+### Inputs and settings
+You can choose whether pies represent:
+parks for park-level pies
+park_loc for cave/locality-level pies
+For your case, I would use park_loc.
+
+```{r}
+## ---- custom-tcs-settings -----------------------------------------------
+species_var <- "F_G_sp"
+park_var    <- "parks"
+group_var   <- "park_loc"          # use "parks" for park-level pies
+hap_var     <- "haplotype_global"
+
+stopifnot(exists("x_haprep"))
+stopifnot(exists("metadata_haprep"))
+stopifnot(exists("metadata_opt"))
+
+stopifnot(inherits(x_haprep, "DNAStringSet"))
+stopifnot(is.data.frame(metadata_haprep))
+stopifnot(is.data.frame(metadata_opt))
+
+required_opt_cols <- c("sequence_id", species_var, park_var, group_var, hap_var)
+missing_opt_cols <- setdiff(required_opt_cols, names(metadata_opt))
+if (length(missing_opt_cols) > 0) {
+  stop("metadata_opt is missing columns: ", paste(missing_opt_cols, collapse = ", "))
+}
+
+required_rep_cols <- c("sequence_id", species_var, hap_var)
+missing_rep_cols <- setdiff(required_rep_cols, names(metadata_haprep))
+if (length(missing_rep_cols) > 0) {
+  stop("metadata_haprep is missing columns: ", paste(missing_rep_cols, collapse = ", "))
+}
+```
+
+
+### Helper functions
+
+2.1 Missing-data-aware distance between two haplotypes
+This counts only conflicting resolved sites and ignores positions where either sequence is unresolved.
+For your case, I would use park_loc.
+
+```{r}
+## ---- custom-distance-functions -----------------------------------------
+missing_symbols <- c("N", "n", "?", "-", ".")
+
+seq_to_vec <- function(seq_char) {
+  strsplit(toupper(seq_char), "")[[1]]
+}
+
+conflict_distance <- function(seq1, seq2, missing = missing_symbols) {
+  x1 <- seq_to_vec(seq1)
+  x2 <- seq_to_vec(seq2)
+  
+  if (length(x1) != length(x2)) {
+    stop("Sequences must have the same aligned length.")
+  }
+  
+  both_resolved <- !(x1 %in% missing) & !(x2 %in% missing)
+  
+  if (!any(both_resolved)) {
+    return(0L)
+  }
+  
+  sum(x1[both_resolved] != x2[both_resolved])
+}
+
+build_custom_distance_matrix <- function(dna_set) {
+  seqs <- as.character(dna_set)
+  ids  <- names(dna_set)
+  
+  n <- length(seqs)
+  D <- matrix(0, nrow = n, ncol = n, dimnames = list(ids, ids))
+  
+  for (i in seq_len(n)) {
+    for (j in seq_len(n)) {
+      if (j <= i) next
+      dij <- conflict_distance(seqs[i], seqs[j])
+      D[i, j] <- dij
+      D[j, i] <- dij
+    }
+  }
+  
+  D
+}
+
+## ---- reduce pie size by compressed size scale -----------------------------------------
+
+scale_haplotype_sizes <- function(freqs, min_cex = 0.7, max_cex = 2.0) {
+  freqs <- as.numeric(freqs)
+  
+  if (length(freqs) == 0) return(numeric(0))
+  if (all(freqs == freqs[1])) return(rep((min_cex + max_cex) / 2, length(freqs)))
+  
+  x <- sqrt(freqs)
+  min_cex + (x - min(x)) / (max(x) - min(x)) * (max_cex - min_cex)
+}
+
+## ---- mutations on segments for two haplotypes -----------------------------------------
+
+
+draw_mutation_segments_on_segment <- function(x0, y0, x1, y1, nsteps,
+                                              seg_len = 0.018, lwd = 1) {
+  if (is.na(nsteps) || nsteps <= 1) return(invisible(NULL))
+  
+  xs <- seq(x0, x1, length.out = nsteps + 2)
+  ys <- seq(y0, y1, length.out = nsteps + 2)
+  
+  dx <- x1 - x0
+  dy <- y1 - y0
+  norm <- sqrt(dx^2 + dy^2)
+  if (norm == 0) return(invisible(NULL))
+  
+  # perpendicular direction
+  px <- -dy / norm
+  py <-  dx / norm
+  
+  for (i in 2:(length(xs) - 1)) {
+    segments(
+      xs[i] - px * seg_len / 2,
+      ys[i] - py * seg_len / 2,
+      xs[i] + px * seg_len / 2,
+      ys[i] + py * seg_len / 2,
+      lwd = lwd
+    )
+  }
+}
+
+```
+
+### Park-based palette with shades for localities
+
+Each park gets one base color; localities within that park get lighter/darker shades of the same hue.
+
+```{r}
+## ---- palette-functions --------------------------------------------------
+make_locality_palette <- function(meta, park_var = "parks", group_var = "park_loc") {
+  
+  park_levels <- meta %>%
+    dplyr::distinct(.data[[park_var]]) %>%
+    dplyr::pull(.data[[park_var]]) %>%
+    as.character() %>%
+    sort()
+  
+  # Distinct base hues for parks
+  base_cols <- setNames(
+    grDevices::hcl.colors(length(park_levels), palette = "Set 2"),
+    park_levels
+  )
+  
+  locality_df <- meta %>%
+    dplyr::distinct(
+      park = .data[[park_var]],
+      locality = .data[[group_var]]
+    ) %>%
+    dplyr::arrange(park, locality)
+  
+  locality_cols <- c()
+  
+  for (pk in park_levels) {
+    locs <- locality_df %>%
+      dplyr::filter(park == pk) %>%
+      dplyr::pull(locality) %>%
+      as.character()
+    
+    n_locs <- length(locs)
+    base_col <- base_cols[[pk]]
+    
+    if (n_locs == 1) {
+      shades <- base_col
+    } else {
+      # Clear light-to-dark family around the park color
+      shades <- grDevices::colorRampPalette(
+        c(
+          grDevices::adjustcolor(base_col, red.f = 1.35, green.f = 1.35, blue.f = 1.35),
+          base_col,
+          grDevices::adjustcolor(base_col, red.f = 0.65, green.f = 0.65, blue.f = 0.65)
+        )
+      )(n_locs)
+    }
+    
+    names(shades) <- locs
+    locality_cols <- c(locality_cols, shades)
+  }
+  
+  list(
+    park_colors = base_cols,
+    locality_colors = locality_cols
+  )
+}
+```
+
+### Frequency table of haplotypes by locality
+
+```{r}
+## ---- frequency-table-function ------------------------------------------
+build_haplotype_frequency_table <- function(meta_sp, hap_ids, group_levels, hap_var, group_var) {
+  
+  tab_obs <- table(meta_sp[[hap_var]], meta_sp[[group_var]])
+  
+  tab_full <- matrix(
+    0L,
+    nrow = length(hap_ids),
+    ncol = length(group_levels),
+    dimnames = list(hap_ids, group_levels)
+  )
+  
+  tab_full[rownames(tab_obs), colnames(tab_obs)] <- tab_obs
+  
+  tab_full
+}
+```
+
+### Plot one species network
+
+This function:
+subsets the optimized data
+computes the custom haplotype distance matrix
+builds the TCS network in pegas
+plots pie charts by locality
+colors localities by park-based shades
+saves one PDF per species
+
+```{r}
+plot_custom_tcs_species <- function(species_name,
+                                    x_haprep,
+                                    metadata_haprep,
+                                    metadata_opt,
+                                    species_var = "F_G_sp",
+                                    park_var = "parks",
+                                    group_var = "park_loc",
+                                    hap_var = "haplotype_global",
+                                    out_dir = "results/custom_tcs_networks",
+                                    width = 9,
+                                    height = 9,
+                                    global_pal = NULL) {
+  
+  dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+  
+  meta_sp <- metadata_opt %>%
+    dplyr::filter(.data[[species_var]] == species_name)
+  
+  if (nrow(meta_sp) == 0) {
+    warning("No rows in metadata_opt for species: ", species_name)
+    return(NULL)
+  }
+  
+  meta_rep_sp <- metadata_haprep %>%
+    dplyr::filter(.data[[species_var]] == species_name) %>%
+    dplyr::arrange(.data[[hap_var]])
+  
+  if (nrow(meta_rep_sp) == 0) {
+    warning("No representative haplotypes for species: ", species_name)
+    return(NULL)
+  }
+  
+  idx_rep <- match(meta_rep_sp$sequence_id, names(x_haprep))
+  if (any(is.na(idx_rep))) {
+    stop(
+      "Could not match representative sequences for species: ", species_name,
+      ". Missing sequence_ids: ",
+      paste(meta_rep_sp$sequence_id[is.na(idx_rep)], collapse = ", ")
+    )
+  }
+  
+  x_rep_sp <- x_haprep[idx_rep]
+  names(x_rep_sp) <- as.character(meta_rep_sp[[hap_var]])
+  hap_ids <- names(x_rep_sp)
+  
+  message(
+    "Species: ", species_name,
+    " | representatives: ", length(x_rep_sp),
+    " | total sequences: ", nrow(meta_sp)
+  )
+  
+  D_custom <- build_custom_distance_matrix(x_rep_sp)
+  if (any(is.na(D_custom))) {
+    stop("Distance matrix contains NA values for species: ", species_name)
+  }
+  
+  group_levels_sp <- meta_sp %>%
+    dplyr::distinct(.data[[group_var]]) %>%
+    dplyr::pull(.data[[group_var]]) %>%
+    as.character() %>%
+    sort()
+  
+  freq_tab <- build_haplotype_frequency_table(
+    meta_sp = meta_sp,
+    hap_ids = hap_ids,
+    group_levels = group_levels_sp,
+    hap_var = hap_var,
+    group_var = group_var
+  )
+  
+  if (is.null(global_pal)) {
+    pal <- make_locality_palette(
+      meta = meta_sp,
+      park_var = park_var,
+      group_var = group_var
+    )
+  } else {
+    pal <- global_pal
+  }
+  
+  pie_cols <- pal$locality_colors[group_levels_sp]
+  names(pie_cols) <- group_levels_sp
+  park_cols <- pal$park_colors
+  
+  if (any(is.na(pie_cols))) {
+    stop(
+      "Missing locality colors for species ", species_name,
+      ". Unmatched levels: ",
+      paste(group_levels_sp[is.na(pie_cols)], collapse = ", ")
+    )
+  }
+  
+  node_sizes <- scale_haplotype_sizes(
+    rowSums(freq_tab),
+    min_cex = 0.7,
+    max_cex = 1.8
+  )
+  
+  sp_safe <- gsub("[^A-Za-z0-9_\\-]", "_", species_name)
+  out_pdf <- file.path(
+    out_dir,
+    paste0("custom_TCS_", sp_safe, "_by_", group_var, ".pdf")
+  )
+  
+  if (file.exists(out_pdf)) file.remove(out_pdf)
+  
+  grDevices::pdf(out_pdf, width = width, height = height)
+  ok <- FALSE
+  
+  tryCatch({
+    n_haps <- length(hap_ids)
+    
+    # ---------------------------
+    # 1 haplotype
+    # ---------------------------
+    if (n_haps == 1) {
+      plot.new()
+      plot.window(xlim = c(0, 1), ylim = c(0, 1))
+      
+      plotrix::floating.pie(
+        xpos = 0.5,
+        ypos = 0.5,
+        x = as.numeric(freq_tab[1, ]),
+        radius = 0.13,
+        col = pie_cols[colnames(freq_tab)],
+        border = "black"
+      )
+      
+      text(0.5, 0.68, labels = hap_ids[1], cex = 1)
+      title(main = paste("TCS network -", species_name))
+      
+      legend(
+        "topright",
+        legend = group_levels_sp,
+        fill = pie_cols[group_levels_sp],
+        border = NA,
+        bty = "n",
+        cex = 0.8,
+        title = group_var
+      )
+      
+      ok <- TRUE
+      
+    } else if (n_haps == 2) {
+      # ---------------------------
+      # 2 haplotypes
+      # ---------------------------
+      plot.new()
+      plot.window(xlim = c(0, 1), ylim = c(0, 1))
+      
+      x_pos <- c(0.30, 0.70)
+      y_pos <- c(0.5, 0.5)
+      
+      # draw branch first
+      segments(x_pos[1], y_pos[1], x_pos[2], y_pos[2], lwd = 1.5, col = "grey40")
+      
+      # draw mutation segments on branch
+      draw_mutation_segments_on_segment(
+        x0 = x_pos[1],
+        y0 = y_pos[1],
+        x1 = x_pos[2],
+        y1 = y_pos[2],
+        nsteps = as.integer(D_custom[1, 2]),
+        seg_len = 0.025,
+        lwd = 1
+      )
+      
+      # draw pies on top of line
+      for (i in 1:2) {
+        plotrix::floating.pie(
+          xpos = x_pos[i],
+          ypos = y_pos[i],
+          x = as.numeric(freq_tab[i, ]),
+          radius = 0.05 + 0.02 * node_sizes[i],
+          col = pie_cols[colnames(freq_tab)],
+          border = "black"
+        )
+        text(x_pos[i], y_pos[i] + 0.11, labels = hap_ids[i], cex = 0.85)
+      }
+      
+      title(main = paste("TCS network -", species_name))
+      
+      legend(
+        "topleft",
+        legend = names(park_cols),
+        fill = park_cols,
+        border = NA,
+        bty = "n",
+        cex = 0.8,
+        title = "Parks"
+      )
+      
+      legend(
+        "topright",
+        legend = group_levels_sp,
+        fill = pie_cols[group_levels_sp],
+        border = NA,
+        bty = "n",
+        cex = 0.7,
+        title = group_var
+      )
+      
+      ok <- TRUE
+      
+    } else {
+      # ---------------------------
+      # >= 3 haplotypes
+      # ---------------------------
+      dna_rep <- ape::as.DNAbin(as.matrix(x_rep_sp))
+      h <- pegas::haplotype(dna_rep, strict = TRUE)
+      
+      if (nrow(h) != length(hap_ids)) {
+        stop(
+          "Species ", species_name,
+          ": pegas collapsed representative sequences (", nrow(h),
+          " nodes for ", length(hap_ids), " representatives)."
+        )
+      }
+      
+      h_index <- attr(h, "index")
+      peg_order <- unlist(h_index)
+      hap_ids_ordered <- hap_ids[peg_order]
+      rownames(h) <- hap_ids_ordered
+      
+      D_ordered <- D_custom[hap_ids_ordered, hap_ids_ordered, drop = FALSE]
+      freq_tab2 <- freq_tab[hap_ids_ordered, , drop = FALSE]
+      node_sizes2 <- scale_haplotype_sizes(
+        rowSums(freq_tab2),
+        min_cex = 0.7,
+        max_cex = 1.8
+      )
+      
+      net <- pegas::haploNet(h, d = stats::as.dist(D_ordered))
+      
+      # suppress alternative links
+      attr(net, "alter.links") <- NULL
+      
+      pie_cols2 <- pie_cols[colnames(freq_tab2)]
+      
+      try_main <- try(
+        plot(
+          net,
+          size = node_sizes2,
+          pie = freq_tab2,
+          bg = pie_cols2,
+          labels = TRUE,
+          show.mutation = 2,   # always short mutation segments
+          cex = 0.75,
+          fast = TRUE,
+          scale.ratio = 1.2,
+          threshold = 0
+        ),
+        silent = TRUE
+      )
+      
+      if (inherits(try_main, "try-error")) {
+        # simple manual fallback
+        plot.new()
+        plot.window(xlim = c(0, 1), ylim = c(0, 1))
+        
+        n <- nrow(freq_tab2)
+        x_pos <- seq(0.1, 0.9, length.out = n)
+        y_pos <- rep(0.5, n)
+        
+        for (i in seq_len(n - 1)) {
+          segments(x_pos[i], y_pos[i], x_pos[i + 1], y_pos[i + 1], col = "grey40")
+          draw_mutation_segments_on_segment(
+            x0 = x_pos[i],
+            y0 = y_pos[i],
+            x1 = x_pos[i + 1],
+            y1 = y_pos[i + 1],
+            nsteps = 1,
+            seg_len = 0.02,
+            lwd = 1
+          )
+        }
+        
+        for (i in seq_len(n)) {
+          plotrix::floating.pie(
+            xpos = x_pos[i],
+            ypos = y_pos[i],
+            x = as.numeric(freq_tab2[i, ]),
+            radius = 0.03 + 0.02 * node_sizes2[i],
+            col = pie_cols2,
+            border = "black"
+          )
+          text(x_pos[i], y_pos[i] + 0.08, labels = rownames(freq_tab2)[i], cex = 0.7)
+        }
+      }
+      
+      title(main = paste("TCS network -", species_name))
+      
+      legend(
+        "topleft",
+        legend = names(park_cols),
+        fill = park_cols,
+        border = NA,
+        bty = "n",
+        cex = 0.8,
+        title = "Parks"
+      )
+      
+      legend(
+        "topright",
+        legend = colnames(freq_tab2),
+        fill = pie_cols[colnames(freq_tab2)],
+        border = NA,
+        bty = "n",
+        cex = 0.7,
+        title = group_var
+      )
+      
+      ok <- TRUE
+    }
+  }, error = function(e) {
+    message("Plot failed for ", species_name, ": ", e$message)
+  })
+  
+  grDevices::dev.off()
+  
+  if (!ok) {
+    warning("Network plotting failed for species: ", species_name)
+    return(NULL)
+  }
+  
+  message("Wrote custom TCS network: ", out_pdf)
+  
+  list(
+    species = species_name,
+    file = out_pdf,
+    distance_matrix = D_custom,
+    frequency_table = freq_tab,
+    park_colors = park_cols,
+    locality_colors = pie_cols
+  )
+}
+
+```
+
+### Run for all species
+
+```{r}
+## ---- run-custom-tcs-all-species ----------------------------------------
+species_levels <- metadata_opt %>%
+  dplyr::distinct(.data[[species_var]]) %>%
+  dplyr::pull(.data[[species_var]]) %>%
+  as.character() %>%
+  sort()
+
+global_pal <- make_locality_palette(
+  meta = metadata_opt,
+  park_var = "parks",
+  group_var = "park_loc"
+)
+
+network_results <- lapply(species_levels, function(sp) {
+  message("Running species: ", sp)
+  plot_custom_tcs_species(
+    species_name = sp,
+    x_haprep = x_haprep,
+    metadata_haprep = metadata_haprep,
+    metadata_opt = metadata_opt,
+    global_pal = global_pal
+  )
+})
+
+names(network_results) <- species_levels
+```
+
+### Save a summary table of network files
+
+```{r, echo=TRUE, results='hide'}
+## ---- custom-tcs-network-summary ----------------------------------------
+network_summary <- purrr::map_dfr(network_results, function(x) {
+  if (is.null(x)) return(NULL)
+  tibble::tibble(
+    Species = x$species,
+    File = x$file
+  )
+})
+
+write.csv(
+  network_summary,
+  "results_tcs_networks/network_summary.csv",
+  row.names = FALSE
+)
+
+network_summary
+```
+
+### All in a single document
+
+```{r}
+## ---- publishable-combined-custom-tcs -----------------------------------
+
+# Keep only species with > 2 representative haplotypes
+species_keep <- species_levels[
+  vapply(species_levels, function(sp) {
+    metadata_haprep %>%
+      dplyr::filter(.data[[species_var]] == sp) %>%
+      nrow() > 2
+  }, logical(1))
+]
+
+message("Species retained (> 2 haplotypes): ", length(species_keep))
+
+
+# Helper: draw one species into the current plotting panel
+draw_custom_tcs_panel <- function(species_name,
+                                  x_haprep,
+                                  metadata_haprep,
+                                  metadata_opt,
+                                  species_var = "F_G_sp",
+                                  park_var = "parks",
+                                  group_var = "park_loc",
+                                  hap_var = "haplotype_global",
+                                  global_pal) {
+  
+  meta_sp <- metadata_opt %>%
+    dplyr::filter(.data[[species_var]] == species_name)
+  
+  meta_rep_sp <- metadata_haprep %>%
+    dplyr::filter(.data[[species_var]] == species_name) %>%
+    dplyr::arrange(.data[[hap_var]])
+  
+  # Skip species with 2 or fewer haplotypes
+  if (nrow(meta_rep_sp) <= 2) {
+    plot.new()
+    text(0.5, 0.5, paste0(species_name, "\n<= 2 haplotypes"))
+    return(invisible(NULL))
+  }
+  
+  idx_rep <- match(meta_rep_sp$sequence_id, names(x_haprep))
+  
+  if (any(is.na(idx_rep))) {
+    plot.new()
+    text(0.5, 0.5, paste0("Missing representative sequences for\n", species_name))
+    return(invisible(NULL))
+  }
+  
+  x_rep_sp <- x_haprep[idx_rep]
+  names(x_rep_sp) <- as.character(meta_rep_sp[[hap_var]])
+  hap_ids <- names(x_rep_sp)
+  
+  D_custom <- build_custom_distance_matrix(x_rep_sp)
+  
+  if (any(is.na(D_custom))) {
+    plot.new()
+    text(0.5, 0.5, paste0("Distance matrix contains NA for\n", species_name))
+    return(invisible(NULL))
+  }
+  
+  group_levels_sp <- meta_sp %>%
+    dplyr::distinct(.data[[group_var]]) %>%
+    dplyr::pull(.data[[group_var]]) %>%
+    as.character() %>%
+    sort()
+  
+  freq_tab <- build_haplotype_frequency_table(
+    meta_sp = meta_sp,
+    hap_ids = hap_ids,
+    group_levels = group_levels_sp,
+    hap_var = hap_var,
+    group_var = group_var
+  )
+  
+  pie_cols <- global_pal$locality_colors[group_levels_sp]
+  names(pie_cols) <- group_levels_sp
+  
+  if (any(is.na(pie_cols))) {
+    plot.new()
+    text(0.5, 0.5, paste0("Missing locality colors for\n", species_name))
+    return(invisible(NULL))
+  }
+  
+  dna_rep <- ape::as.DNAbin(as.matrix(x_rep_sp))
+  h <- pegas::haplotype(dna_rep, strict = TRUE)
+  
+  if (nrow(h) != length(hap_ids)) {
+    plot.new()
+    text(
+      0.5, 0.5,
+      paste0(
+        species_name,
+        "\npegas collapsed representatives\n(",
+        nrow(h), " nodes for ", length(hap_ids), " haplotypes)"
+      )
+    )
+    return(invisible(NULL))
+  }
+  
+  h_index <- attr(h, "index")
+  peg_order <- unlist(h_index)
+  hap_ids_ordered <- hap_ids[peg_order]
+  rownames(h) <- hap_ids_ordered
+  
+  D_ordered <- D_custom[hap_ids_ordered, hap_ids_ordered, drop = FALSE]
+  freq_tab2 <- freq_tab[hap_ids_ordered, , drop = FALSE]
+  
+  node_sizes2 <- scale_haplotype_sizes(
+    rowSums(freq_tab2),
+    min_cex = 0.7,
+    max_cex = 1.8
+  )
+  
+  net <- pegas::haploNet(h, d = stats::as.dist(D_ordered))
+  attr(net, "alter.links") <- NULL
+  
+  pie_cols2 <- pie_cols[colnames(freq_tab2)]
+  
+  try_main <- try(
+    plot(
+      net,
+      size = node_sizes2,
+      pie = freq_tab2,
+      bg = pie_cols2,
+      labels = TRUE,
+      show.mutation = 2,
+      cex = 0.75,
+      fast = TRUE,
+      scale.ratio = 1.2,
+      threshold = 0
+    ),
+    silent = TRUE
+  )
+  
+  if (inherits(try_main, "try-error")) {
+    plot.new()
+    plot.window(xlim = c(0, 1), ylim = c(0, 1))
+    
+    n <- nrow(freq_tab2)
+    x_pos <- seq(0.1, 0.9, length.out = n)
+    y_pos <- rep(0.5, n)
+    
+    for (i in seq_len(n - 1)) {
+      segments(x_pos[i], y_pos[i], x_pos[i + 1], y_pos[i + 1], col = "grey40")
+      draw_mutation_segments_on_segment(
+        x0 = x_pos[i],
+        y0 = y_pos[i],
+        x1 = x_pos[i + 1],
+        y1 = y_pos[i + 1],
+        nsteps = 1,
+        seg_len = 0.02,
+        lwd = 1
+      )
+    }
+    
+    for (i in seq_len(n)) {
+      plotrix::floating.pie(
+        xpos = x_pos[i],
+        ypos = y_pos[i],
+        x = as.numeric(freq_tab2[i, ]),
+        radius = 0.03 + 0.02 * node_sizes2[i],
+        col = pie_cols2,
+        border = "black"
+      )
+      text(x_pos[i], y_pos[i] + 0.08, labels = rownames(freq_tab2)[i], cex = 0.7)
+    }
+  }
+  
+  title(main = species_name, cex.main = 0.95)
+  invisible(NULL)
+}
+
+
+# Output file
+out_file_combined <- "results_tcs_networks/custom_TCS_all_species_publishable.pdf"
+dir.create(dirname(out_file_combined), showWarnings = FALSE, recursive = TRUE)
+
+# Global legend content
+all_groups <- metadata_opt %>%
+  dplyr::distinct(.data[[group_var]]) %>%
+  dplyr::pull(.data[[group_var]]) %>%
+  as.character() %>%
+  sort()
+
+pie_cols_global <- global_pal$locality_colors[all_groups]
+park_cols <- global_pal$park_colors
+
+# Layout
+ncol_panels <- 4
+nspp <- length(species_keep)
+nrow_panels <- ceiling(nspp / ncol_panels)
+
+panel_ids <- matrix(
+  seq_len(nrow_panels * ncol_panels),
+  nrow = nrow_panels,
+  ncol = ncol_panels,
+  byrow = TRUE
+)
+
+legend_id <- max(panel_ids) + 1
+lay <- cbind(panel_ids, rep(legend_id, nrow_panels))
+
+grDevices::pdf(out_file_combined, width = 18, height = 12, onefile = TRUE)
+
+oldpar <- par(no.readonly = TRUE)
+
+layout(
+  lay,
+  widths = c(rep(1, ncol_panels), 1.5),
+  heights = rep(1, nrow_panels)
+)
+
+par(
+  oma = c(1, 1, 4, 1),
+  mar = c(1.5, 1.5, 2.2, 1),
+  xpd = NA
+)
+
+# Draw species panels
+for (i in seq_len(nrow_panels * ncol_panels)) {
+  if (i <= nspp) {
+    sp <- species_keep[i]
+    try(
+      draw_custom_tcs_panel(
+        species_name = sp,
+        x_haprep = x_haprep,
+        metadata_haprep = metadata_haprep,
+        metadata_opt = metadata_opt,
+        species_var = species_var,
+        park_var = "parks",
+        group_var = "park_loc",
+        hap_var = "haplotype_global",
+        global_pal = global_pal
+      ),
+      silent = TRUE
+    )
+  } else {
+    plot.new()
+  }
+}
+
+# Shared legend panel
+par(mar = c(1, 1, 1, 1))
+plot.new()
+plot.window(xlim = c(0, 1), ylim = c(0, 1))
+
+legend(
+  x = 0.02, y = 0.98,
+  legend = names(park_cols),
+  fill = park_cols,
+  border = NA,
+  bty = "n",
+  cex = 0.9,
+  title = "Parks",
+  xjust = 0,
+  yjust = 1
+)
+
+legend(
+  x = 0.02, y = 0.62,
+  legend = all_groups,
+  fill = pie_cols_global[all_groups],
+  border = NA,
+  bty = "n",
+  cex = 0.8,
+  title = group_var,
+  xjust = 0,
+  yjust = 1
+)
+
+mtext(
+  "TCS haplotype networks across species",
+  side = 3,
+  outer = TRUE,
+  line = 1,
+  cex = 1.4,
+  font = 2
+)
+
+par(oldpar)
+grDevices::dev.off()
+
+message("Wrote combined publishable PDF: ", out_file_combined)
+
+
+```
+
+
+## Isolation-by-distance MRM analyses by species
+
+### Settings
+
+Input files:
+- Pairwise ΦST data: `results_structure/pairwise_phist_table_sig.csv`
+- Geographic distances: `data/cave_distances.csv`
+
+Main model:
+- linearized PhiST ~ log10(geographic distance + 1)
+
+Sensitivity model:
+- raw PhiST ~ log10(geographic distance + 1)
+
+The script runs one MRM per species using ecodist::MRM, writes
+summary tables, matched pairwise data, and diagnostic plots.
+
+```{r}
+nperm <- 9999
+set.seed(12345)
+```
+
+Minimum number of caves required for a species-level MRM.
+Four caves produce only six pairwise distances, so interpret those
+species cautiously. Five or more caves is preferable.
+
+```{r}
+min_caves <- 4
+```
+
+PhiST/(1-PhiST) is undefined when PhiST = 1. Exact values of 1 are
+replaced by this upper bound only for the linearized analysis.
+The raw-PhiST sensitivity analysis is unaffected.
+
+```{r}
+phi_upper_bound <- 0.999
+```
+
+Set TRUE to remove pairwise comparisons involving any cave with n < min_n.
+
+```{r}
+filter_by_sample_size <- FALSE
+min_n <- 2
+```
+
+### Read and validate data
+
+```{r}
+output_dir <- "results_MRM"
+phi <- read.csv(
+  "results_structure/pairwise_phist_table_sig.csv",
+  stringsAsFactors = FALSE,
+  check.names = FALSE
+)
+geo <- read.csv(
+  "data/cave_distances.csv",
+  row.names = 1,
+  check.names = FALSE
+)
+geo <- as.matrix(geo)
+storage.mode(geo) <- "numeric"
+
+required_phi_columns <- c(
+  "Species", "Population_1", "Population_2",
+  "N1", "N2", "PhiST"
+)
+missing_columns <- setdiff(required_phi_columns, names(phi))
+if (length(missing_columns) > 0) {
+  stop("Missing columns in pairwise PhiST table: ",
+       paste(missing_columns, collapse = ", "))
+}
+
+if (!identical(rownames(geo), colnames(geo))) {
+  stop("Geographic distance matrix row and column names are not identical and ordered equally.")
+}
+
+if (!isTRUE(all.equal(geo, t(geo), tolerance = 1e-8))) {
+  stop("Geographic distance matrix is not symmetric.")
+}
+
+if (any(diag(geo) != 0, na.rm = TRUE)) {
+  warning("The geographic distance matrix has non-zero diagonal values.")
+}
+
+used_caves <- unique(c(phi$Population_1, phi$Population_2))
+missing_caves <- setdiff(used_caves, rownames(geo))
+if (length(missing_caves) > 0) {
+  stop("These caves occur in the PhiST table but not in the distance matrix: ",
+       paste(missing_caves, collapse = ", "))
+}
+
+if (any(phi$PhiST < 0, na.rm = TRUE)) {
+  warning("Negative PhiST values detected; they will be set to zero.")
+  phi$PhiST[phi$PhiST < 0] <- 0
+}
+
+if (any(phi$PhiST > 1, na.rm = TRUE)) {
+  stop("PhiST values greater than 1 were detected.")
+}
+
+if (filter_by_sample_size) {
+  phi <- phi[phi$N1 >= min_n & phi$N2 >= min_n, , drop = FALSE]
+}
+
+dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
+```
+
+### Helper functions
+
+```{r}
+# Extract a named statistic safely from ecodist output.
+extract_named <- function(x, candidate_names, fallback_position = NA_integer_) {
+  if (is.null(x)) return(NA_real_)
+  if (!is.null(names(x))) {
+    hit <- intersect(candidate_names, names(x))
+    if (length(hit) > 0) return(as.numeric(x[hit[1]]))
+  }
+  if (!is.na(fallback_position) && length(x) >= fallback_position) {
+    return(as.numeric(x[fallback_position]))
+  }
+  NA_real_
+}
+
+extract_mrm_summary <- function(model, species, response_name,
+                                n_caves, n_pairs, n_phi_one) {
+  coef_mat <- as.matrix(model$coef)
+
+  # ecodist normally returns rows for intercept and predictor, and columns
+  # containing the coefficient and permutation P-value.
+  predictor_row <- nrow(coef_mat)
+  slope <- as.numeric(coef_mat[predictor_row, 1])
+  slope_p <- if (ncol(coef_mat) >= 2) as.numeric(coef_mat[predictor_row, 2]) else NA_real_
+  intercept <- as.numeric(coef_mat[1, 1])
+
+  r2 <- extract_named(model$r.squared,
+                      c("R2", "r.squared", "R-squared"), 1)
+  r2_p <- extract_named(model$r.squared,
+                        c("pval", "p.value", "P-value"), 2)
+
+  f_stat <- extract_named(model$F.test,
+                          c("F", "F-statistic"), 1)
+  f_p <- extract_named(model$F.test,
+                       c("pval", "p.value", "P-value"), 2)
+
+  data.frame(
+    Species = species,
+    Response = response_name,
+    N_caves = n_caves,
+    N_pairs = n_pairs,
+    N_exact_PhiST_1 = n_phi_one,
+    Intercept = intercept,
+    Slope = slope,
+    Slope_permutation_P = slope_p,
+    R_squared = r2,
+    R_squared_permutation_P = r2_p,
+    F_statistic = f_stat,
+    F_permutation_P = f_p,
+    Pearson_r = NA_real_,
+    Mantel_r = NA_real_,
+    Mantel_permutation_P = NA_real_,
+    stringsAsFactors = FALSE
+  )
+}
+
+run_species_mrm <- function(sp, dat, geo_matrix) {
+  x <- dat[dat$Species == sp, , drop = FALSE]
+
+  caves <- sort(unique(c(x$Population_1, x$Population_2)))
+  n_caves <- length(caves)
+
+  if (n_caves < min_caves) {
+    return(list(
+      summary = data.frame(
+        Species = sp,
+        Response = NA_character_,
+        N_caves = n_caves,
+        N_pairs = nrow(x),
+        N_exact_PhiST_1 = sum(x$PhiST == 1, na.rm = TRUE),
+        Intercept = NA_real_, Slope = NA_real_,
+        Slope_permutation_P = NA_real_, R_squared = NA_real_,
+        R_squared_permutation_P = NA_real_, F_statistic = NA_real_,
+        F_permutation_P = NA_real_,
+        Pearson_r = NA_real_,
+        Mantel_r = NA_real_,
+        Mantel_permutation_P = NA_real_,
+        Status = paste0("Skipped: fewer than ", min_caves, " caves"),
+        stringsAsFactors = FALSE
+      ),
+      pairs = NULL,
+      models = NULL
+    ))
+  }
+
+  # Create unordered pair keys so matching is independent of cave order.
+  x$key <- vapply(seq_len(nrow(x)), function(i) {
+    paste(sort(c(x$Population_1[i], x$Population_2[i])), collapse = "||")
+  }, character(1))
+
+  # Check for duplicated population pairs within species.
+  if (anyDuplicated(x$key)) {
+    stop("Duplicated cave pair(s) found for species ", sp)
+  }
+
+  # Build complete pair table in the order used by stats::dist():
+  # lower triangle, column by column.
+  geo_sub <- geo_matrix[caves, caves, drop = FALSE]
+  idx <- which(lower.tri(geo_sub), arr.ind = TRUE)
+
+  pairs <- data.frame(
+    Population_1 = rownames(geo_sub)[idx[, "row"]],
+    Population_2 = colnames(geo_sub)[idx[, "col"]],
+    Geographic_km = geo_sub[idx],
+    stringsAsFactors = FALSE
+  )
+  pairs$key <- vapply(seq_len(nrow(pairs)), function(i) {
+    paste(sort(c(pairs$Population_1[i], pairs$Population_2[i])), collapse = "||")
+  }, character(1))
+
+  match_index <- match(pairs$key, x$key)
+  pairs$PhiST <- x$PhiST[match_index]
+  pairs$N1 <- x$N1[match_index]
+  pairs$N2 <- x$N2[match_index]
+
+  if (anyNA(pairs$PhiST)) {
+    missing_pair_labels <- paste(
+      pairs$Population_1[is.na(pairs$PhiST)],
+      pairs$Population_2[is.na(pairs$PhiST)], sep = " vs "
+    )
+    stop("Species ", sp, " lacks PhiST values for: ",
+         paste(missing_pair_labels, collapse = "; "))
+  }
+
+  pairs$Geographic_log10 <- log10(pairs$Geographic_km + 1)
+  pairs$PhiST_for_linearization <- pmin(pairs$PhiST, phi_upper_bound)
+  pairs$PhiST_linearized <- pairs$PhiST_for_linearization /
+    (1 - pairs$PhiST_for_linearization)
+
+  # Convert vectors to dist objects with labels attached. ecodist::MRM
+  # performs permutation tests for coefficients and R-squared.
+  make_dist <- function(values) {
+    structure(values,
+              Size = n_caves,
+              Labels = caves,
+              Diag = FALSE,
+              Upper = FALSE,
+              method = "user-defined",
+              class = "dist")
+  }
+
+  geo_log_dist <- make_dist(pairs$Geographic_log10)
+  phi_lin_dist <- make_dist(pairs$PhiST_linearized)
+  phi_raw_dist <- make_dist(pairs$PhiST)
+
+  model_lin <- ecodist::MRM(
+    phi_lin_dist ~ geo_log_dist,
+    nperm = nperm,
+    method = "linear",
+    mrank = FALSE
+  )
+
+  model_raw <- ecodist::MRM(
+    phi_raw_dist ~ geo_log_dist,
+    nperm = nperm,
+    method = "linear",
+    mrank = FALSE
+  )
+
+  # Standardized effect sizes. With one predictor, Pearson r and Mantel r
+  # should be identical or nearly identical; the Mantel test adds a
+  # permutation-based P-value appropriate for distance matrices.
+  pearson_lin <- cor(
+    as.vector(phi_lin_dist),
+    as.vector(geo_log_dist),
+    method = "pearson",
+    use = "complete.obs"
+  )
+  pearson_raw <- cor(
+    as.vector(phi_raw_dist),
+    as.vector(geo_log_dist),
+    method = "pearson",
+    use = "complete.obs"
+  )
+
+  mantel_lin <- ecodist::mantel(
+    phi_lin_dist ~ geo_log_dist,
+    nperm = nperm
+  )
+  mantel_raw <- ecodist::mantel(
+    phi_raw_dist ~ geo_log_dist,
+    nperm = nperm
+  )
+
+  # ecodist::mantel() returns a named numeric vector, not a list.
+  # pval1 is the upper-tail permutation P-value, appropriate for the
+  # directional hypothesis of positive isolation by distance.
+  mantel_lin_r <- extract_named(mantel_lin, c("mantelr", "r"), 1)
+  mantel_lin_p <- extract_named(mantel_lin, c("pval1", "p.value", "pval"), 2)
+  mantel_raw_r <- extract_named(mantel_raw, c("mantelr", "r"), 1)
+  mantel_raw_p <- extract_named(mantel_raw, c("pval1", "p.value", "pval"), 2)
+
+  n_phi_one <- sum(pairs$PhiST == 1, na.rm = TRUE)
+
+  sum_lin <- extract_mrm_summary(
+    model_lin, sp, "Linearized_PhiST", n_caves, nrow(pairs), n_phi_one
+  )
+  sum_raw <- extract_mrm_summary(
+    model_raw, sp, "Raw_PhiST", n_caves, nrow(pairs), n_phi_one
+  )
+
+  # Fill the same additional columns in both rows before rbind().
+  sum_lin$Pearson_r <- pearson_lin
+  sum_lin$Mantel_r <- mantel_lin_r
+  sum_lin$Mantel_permutation_P <- mantel_lin_p
+
+  sum_raw$Pearson_r <- pearson_raw
+  sum_raw$Mantel_r <- mantel_raw_r
+  sum_raw$Mantel_permutation_P <- mantel_raw_p
+
+  summary <- rbind(sum_lin, sum_raw)
+  summary$Status <- "Analysed"
+
+  pairs$Species <- sp
+
+  list(
+    summary = summary,
+    pairs = pairs,
+    models = list(
+      linearized = model_lin,
+      raw = model_raw,
+      mantel_linearized = mantel_lin,
+      mantel_raw = mantel_raw
+    )
+  )
+}
+```
+
+
+### Run all species
+
+```{r}
+species_names <- sort(unique(phi$Species))
+results <- lapply(species_names, run_species_mrm, dat = phi, geo_matrix = geo)
+names(results) <- species_names
+
+summary_table <- do.call(rbind, lapply(results, `[[`, "summary"))
+rownames(summary_table) <- NULL
+
+pair_tables <- lapply(results, `[[`, "pairs")
+pair_tables <- pair_tables[!vapply(pair_tables, is.null, logical(1))]
+all_pairs <- if (length(pair_tables) > 0) do.call(rbind, pair_tables) else NULL
+
+write.csv(summary_table,
+          file.path(output_dir, "MRM_summary_by_species.csv"),
+          row.names = FALSE)
+
+if (!is.null(all_pairs)) {
+  write.csv(all_pairs,
+            file.path(output_dir, "MRM_matched_pairwise_data.csv"),
+            row.names = FALSE)
+}
+
+saveRDS(results, file.path(output_dir, "MRM_full_results.rds"))
+```
+
+### Diagnostic plots
+
+```{r}
+analysed_species <- species_names[vapply(results, function(z) !is.null(z$pairs), logical(1))]
+
+for (sp in analysed_species) {
+  d <- results[[sp]]$pairs
+
+  # Raw PhiST plot
+  p_raw <- ggplot(d, aes(x = Geographic_log10, y = PhiST)) +
+    geom_point() +
+    geom_smooth(method = "lm", se = TRUE) +
+    labs(
+      title = paste(sp, "— isolation by distance"),
+      subtitle = "Sensitivity analysis using raw pairwise PhiST",
+      x = "log10(geographic distance in km + 1)",
+      y = "Pairwise PhiST"
+    ) +
+    theme_bw()
+
+  ggsave(
+    filename = file.path(output_dir, paste0(sp, "_MRM_raw_PhiST.png")),
+    plot = p_raw, width = 7, height = 5, dpi = 300
+  )
+
+  # Linearized PhiST plot
+  p_lin <- ggplot(d, aes(x = Geographic_log10, y = PhiST_linearized)) +
+    geom_point() +
+    geom_smooth(method = "lm", se = TRUE) +
+    labs(
+      title = paste(sp, "— isolation by distance"),
+      subtitle = paste0("Linearized PhiST; exact 1 values capped at ",
+                        phi_upper_bound),
+      x = "log10(geographic distance in km + 1)",
+      y = "PhiST / (1 - PhiST)"
+    ) +
+    theme_bw()
+
+  ggsave(
+    filename = file.path(output_dir, paste0(sp, "_MRM_linearized_PhiST.png")),
+    plot = p_lin, width = 7, height = 5, dpi = 300
+  )
+}
+
+```
+
+### Console report
+
+```{r}
+cat("\nMRM analyses completed.\n")
+cat("Results written to:", normalizePath(output_dir), "\n\n")
+print(summary_table)
+
+cat("\nImportant interpretation notes:\n")
+cat("1. Species with fewer than", min_caves, "caves were skipped.\n")
+cat("2. Exact PhiST = 1 values are undefined after linearization and were capped at",
+    phi_upper_bound, "only in the linearized model.\n")
+cat("3. Use the raw-PhiST model as a sensitivity analysis, especially for species",
+    "containing exact PhiST = 1 values.\n")
+cat("4. With only four caves (six pairwise distances), slope and P-value estimates",
+    "are weak and should be interpreted cautiously.\n")
+cat("5. Pearson_r and Mantel_r are standardized effect sizes; use",
+    "Mantel_permutation_P for the permutation test of positive IBD.\n")
+```

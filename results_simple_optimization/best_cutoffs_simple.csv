@@ -1,0 +1,16 @@
+"F_G_sp","min_overlap","n_total","n_keep","prop_kept","n_pops_keep","n_parks_keep","feasible"
+"Ara_Ast_gra",350,8,8,1,3,1,TRUE
+"Ara_Bel_xam",450,3,3,1,2,2,TRUE
+"Ara_Met_bou",370,37,37,1,10,3,TRUE
+"Ara_Met_mer",540,21,21,1,5,1,TRUE
+"Ara_Pho_pha",380,27,24,0.888888888888889,7,3,TRUE
+"Cru_Ste_vir",630,5,5,1,1,1,TRUE
+"Ins_Dic_rel",610,5,5,1,1,1,TRUE
+"Ins_Dol_lin",420,14,14,1,4,2,TRUE
+"Ins_Het_atr",410,11,11,1,4,2,TRUE
+"Ins_Lae_ter",600,14,14,1,5,1,TRUE
+"Ins_Lim_nub",410,72,72,1,15,3,TRUE
+"Ins_Par_can",400,6,6,1,2,1,TRUE
+"Ins_Par_cru",380,8,8,1,2,1,TRUE
+"Ins_Tro_fer",640,4,4,1,4,2,TRUE
+"Ins_Tro_san",560,21,21,1,5,1,TRUE

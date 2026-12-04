@@ -1,0 +1,10 @@
+.Rhistory
+.RData
+.Ruserdata
+.Rproj.user/
+.DS_Store
+
+*_cache/
+*_files/
+*.utf8.md
+*.knit.md

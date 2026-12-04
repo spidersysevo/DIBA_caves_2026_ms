@@ -1,0 +1,11 @@
+"Species","N_used_PhiST","Caves_PhiST","N_used_AMOVA","Parks_AMOVA","Caves_AMOVA","Mean_PhiST_Within_park","PhiST_range_Within_park","Sig_comp_Within_park","Mean_PhiST_Between_parks","PhiST_range_Between_parks","Sig_comp_Between_parks","AMOVA_model","AMOVA_possible"
+"Ara_Ast_gra",7,2,7,1,2,0.172,"0.172–0.172","0/1",NA,NA,NA,"park_loc",TRUE
+"Ara_Met_bou",37,10,37,3,10,0.176,"0–0.579","2/14",0.209,"0–0.615","5/31","parks/park_loc",TRUE
+"Ara_Met_mer",21,5,21,1,5,0.378,"0–1","4/10",NA,NA,NA,"park_loc",TRUE
+"Ara_Pho_pha",24,7,24,3,7,0.15,"0–0.623","2/10",0.451,"0–1","0/11","parks/park_loc",TRUE
+"Ins_Dol_lin",14,4,14,2,4,0.269,"0.257–0.28","1/2",0.201,"0–0.375","0/4","parks/park_loc",TRUE
+"Ins_Het_atr",9,2,9,1,2,0,"0–0","0/1",NA,NA,NA,"park_loc",TRUE
+"Ins_Lae_ter",13,4,13,1,4,0.349,"0–0.68","1/6",NA,NA,NA,"park_loc",TRUE
+"Ins_Lim_nub",72,15,72,3,15,0.105,"0–0.42","5/33",0.169,"0–0.56","25/72","parks/park_loc",TRUE
+"Ins_Par_cru",8,2,8,1,2,0.099,"0.099–0.099","0/1",NA,NA,NA,"park_loc",TRUE
+"Ins_Tro_san",20,4,20,1,4,0.63,"0.252–0.787","6/6",NA,NA,NA,"park_loc",TRUE
