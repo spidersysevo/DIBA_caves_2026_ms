@@ -4,9 +4,9 @@
 The repository includes R scriots witht he analyses conducted on DNA barcopding sequences generated form cave-dwelling invertebrates collected in caves of the XPN de la Diputació de Barcelona.
 
 ## Contents
-- Data: datasets used in the study.
-- Scripts: R scripts for data analysis.
-- Results: outputs and figures.
+- data: datasets used in the study.
+- DIVA_coves_perSpecies: R markdown with R scripts and explanations of the different analyses conducted.
+- results: folders with outputs and figures of the different analyses.
 
 ## Authors
 Miquel A Arnedo, Universitat de Barcelona
